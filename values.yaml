@@ -1,0 +1,255 @@
+# =============================================================================
+# Trading Knowledgebase – Helm Chart Values (values.yaml)
+# =============================================================================
+# Override per-environment via: helm upgrade --install ... -f values-prod.yaml
+
+global:
+  imageRegistry: ""
+  imagePullSecrets: []
+  storageClass: "gp3"
+  region: "us-east-1"
+  tls:
+    enabled: true
+    certManager: true
+    issuerRef:
+      name: letsencrypt-prod
+      kind: ClusterIssuer
+
+# ─── Ingestion Service ────────────────────────────────────────────────────────
+ingestion:
+  enabled: true
+  replicaCount: 6
+  image:
+    repository: trading-kb/ingestion
+    tag: "latest"
+    pullPolicy: IfNotPresent
+  resources:
+    requests:
+      cpu: "1"
+      memory: "2Gi"
+    limits:
+      cpu: "4"
+      memory: "4Gi"
+  autoscaling:
+    enabled: true
+    minReplicas: 6
+    maxReplicas: 40
+    targetCPUUtilizationPercentage: 60
+    targetMemoryUtilizationPercentage: 70
+  affinity:
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - labelSelector:
+            matchLabels:
+              app: ingestion
+          topologyKey: topology.kubernetes.io/zone
+  env:
+    KAFKA_BROKERS: "kafka-headless:9092"
+    UVLOOP_ENABLE: "1"
+  service:
+    type: ClusterIP
+    port: 8080
+    grpcPort: 50051
+
+# ─── Query Engine ─────────────────────────────────────────────────────────────
+queryEngine:
+  enabled: true
+  replicaCount: 4
+  image:
+    repository: trading-kb/query-engine
+    tag: "latest"
+  resources:
+    requests:
+      cpu: "2"
+      memory: "8Gi"      # Arrow in-memory cache
+    limits:
+      cpu: "8"
+      memory: "16Gi"
+  # Co-locate with strategy engines via node affinity
+  nodeSelector:
+    dedicated: "strategy"
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: topology.kubernetes.io/zone
+      whenUnsatisfiable: DoNotSchedule
+  env:
+    FRESHNESS_THRESHOLD_MS: "500"
+    MAX_BOOK_LEVELS: "20"
+
+# ─── ML Pipeline ──────────────────────────────────────────────────────────────
+mlPipeline:
+  enabled: true
+  replicaCount: 2
+  image:
+    repository: trading-kb/ml-pipeline
+    tag: "latest"
+  resources:
+    requests:
+      cpu: "4"
+      memory: "8Gi"
+    limits:
+      cpu: "16"
+      memory: "32Gi"
+      nvidia.com/gpu: "1"
+  cronJobs:
+    continuousTraining:
+      schedule: "0 2 * * *"   # 02:00 UTC daily
+      suspend: false
+
+# ─── Backtesting ──────────────────────────────────────────────────────────────
+backtesting:
+  enabled: true
+  replicaCount: 3
+  image:
+    repository: trading-kb/backtesting
+    tag: "latest"
+  resources:
+    requests:
+      cpu: "4"
+      memory: "16Gi"
+    limits:
+      cpu: "32"
+      memory: "64Gi"
+
+# ─── Audit Service ────────────────────────────────────────────────────────────
+audit:
+  enabled: true
+  replicaCount: 2
+  image:
+    repository: trading-kb/audit
+    tag: "latest"
+  retention:
+    hotDays: 30
+    coldYears: 7
+  otel:
+    endpoint: "http://otel-collector:4317"
+
+# ─── Dashboard ───────────────────────────────────────────────────────────────
+dashboard:
+  enabled: true
+  replicaCount: 2
+  image:
+    repository: trading-kb/dashboard
+    tag: "latest"
+  ingress:
+    enabled: true
+    annotations:
+      kubernetes.io/ingress.class: nginx
+      nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    hosts:
+      - host: dashboard.trading-kb.internal
+        paths:
+          - path: /
+            pathType: Prefix
+  auth:
+    oauth2:
+      enabled: true
+      provider: "azure"
+      mfaRequired: true
+
+# ─── TimescaleDB ─────────────────────────────────────────────────────────────
+timescaledb:
+  enabled: true
+  replicaCount: 3      # patroni cluster: 1 primary + 2 standbys
+  image:
+    repository: timescale/timescaledb-ha
+    tag: "pg15-ts2.11"
+  persistence:
+    size: "10Ti"
+    storageClass: "io2"
+  resources:
+    requests:
+      cpu: "8"
+      memory: "64Gi"
+    limits:
+      cpu: "32"
+      memory: "128Gi"
+  patroni:
+    synchronousMode: true   # RPO = 0 via synchronous replication
+  backup:
+    enabled: true
+    schedule: "0 */4 * * *"
+    s3Bucket: "trading-kb-backups"
+    walArchiving: true
+
+# ─── Kafka ───────────────────────────────────────────────────────────────────
+kafka:
+  enabled: true
+  replicaCount: 9
+  config:
+    defaultReplicationFactor: 3
+    minInsyncReplicas: 2
+    retentionHours: 168    # 7 days hot, tiered to S3 afterwards
+    compressionType: "lz4"
+    enableIdempotence: true
+    transactionalIdPrefix: "trading-kb"
+  persistence:
+    size: "2Ti"
+    storageClass: "io2"
+
+# ─── MLflow ──────────────────────────────────────────────────────────────────
+mlflow:
+  enabled: true
+  artifactRoot: "s3://trading-kb-mlflow-artifacts"
+  backendStore: "postgresql://$(DB_USER):$(DB_PASS)@timescaledb:5432/mlflow"
+
+# ─── OpenTelemetry Collector ─────────────────────────────────────────────────
+otelCollector:
+  enabled: true
+  config:
+    receivers:
+      otlp:
+        protocols: { grpc: {}, http: {} }
+    exporters:
+      loki:
+        endpoint: "http://loki:3100/loki/api/v1/push"
+      prometheus: {}
+      elasticsearch:
+        endpoints: ["http://elasticsearch:9200"]
+    pipelines:
+      traces:
+        receivers:  [otlp]
+        exporters:  [elasticsearch]
+      logs:
+        receivers:  [otlp]
+        exporters:  [loki]
+      metrics:
+        receivers:  [otlp]
+        exporters:  [prometheus]
+
+# ─── Network Policies ────────────────────────────────────────────────────────
+networkPolicies:
+  enabled: true
+  defaultDeny: true    # deny all ingress/egress unless explicitly allowed
+
+# ─── Pod Disruption Budgets ──────────────────────────────────────────────────
+podDisruptionBudgets:
+  ingestion:
+    minAvailable: "50%"
+  queryEngine:
+    minAvailable: 2
+  timescaledb:
+    minAvailable: 2    # at least primary + 1 standby
+
+# ─── Resource Quotas (per-namespace, per-strategy isolation) ─────────────────
+resourceQuotas:
+  strategyA:
+    limits.cpu: "8"
+    limits.memory: "16Gi"
+    requests.cpu: "2"
+    requests.memory: "4Gi"
+  strategyB:
+    limits.cpu: "4"
+    limits.memory: "8Gi"
+
+# ─── Security ────────────────────────────────────────────────────────────────
+security:
+  podSecurityStandard: "restricted"
+  tls13Only: true
+  encryption:
+    atRest:
+      enabled: true
+      kmsKeyArn: "arn:aws:kms:us-east-1:123456789:key/..."
+  hsm:
+    enabled: true        # Thales / AWS CloudHSM for API keys
+    provider: "aws-cloudhsm"
